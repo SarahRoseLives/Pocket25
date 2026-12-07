@@ -29,6 +29,7 @@
 namespace {
 
 constexpr float kTwoPi = 6.28318530717958647692f;
+static bool g_warned_ted_dl_oversize = false;
 constexpr float kPi = 3.14159265358979323846f;
 
 static inline bool
@@ -308,6 +309,13 @@ op25_gardner_cc(struct demod_state* d) {
         int twice_sps_required = (twice_sps_op25 > twice_sps_mmse) ? twice_sps_op25 : twice_sps_mmse;
 
         if (twice_sps_required > TED_DL_SIZE) {
+            /* Say once why CQPSK output stopped instead of failing silently
+             * (backported from upstream dsd-neo 9d4b5927). */
+            if (!g_warned_ted_dl_oversize) {
+                fprintf(stderr, "[GARDNER] disabled: required delay line %d exceeds TED_DL_SIZE=%d (sps=%d)\n",
+                        twice_sps_required, TED_DL_SIZE, sps);
+                g_warned_ted_dl_oversize = true;
+            }
             d->lp_len = 0;
             return;
         }
