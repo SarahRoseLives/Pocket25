@@ -119,10 +119,16 @@ mmse_interp_8tap(const float* s, float mu) {
     const float* taps_hi = mmse_taps[idx_hi];
     float one_minus_frac = 1.0f - frac;
 
+    /* GNU Radio's fir_filter stores taps REVERSED before the dot product, so
+     * the table rows above must be applied back-to-front. Applied straight,
+     * the interpolator runs backward in time (x[4 - mu] instead of x[3 + mu]),
+     * which inverts the fractional feedback of the Gardner timing loop and
+     * makes it limit-cycle across a whole sample.
+     * Backported from upstream dsd-neo 82a066b7 (#332). */
     float acc = 0.0f;
     for (int k = 0; k < MMSE_NTAPS; k++) {
         float tap = one_minus_frac * taps_lo[k] + frac * taps_hi[k];
-        acc += tap * s[k];
+        acc += tap * s[MMSE_NTAPS - 1 - k];
     }
     return acc;
 }
