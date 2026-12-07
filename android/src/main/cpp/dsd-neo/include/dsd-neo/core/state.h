@@ -332,7 +332,10 @@ struct dsd_state {
     char err_bufR[64];
     char fsubtype[16];
     char ftype[16];
-    int symbolcnt;
+    /* Free-running symbol count. Unsigned so it wraps instead of overflowing
+     * (signed overflow after ~5 days at 4800 sym/s); backported from upstream
+     * dsd-neo b6f0cabc. */
+    uint32_t symbolcnt;
     int symbolc;
 
     /* C4FM timing assist (clock loop hinting). Lightweight EL/M&M error drives
