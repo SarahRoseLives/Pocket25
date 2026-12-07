@@ -647,6 +647,7 @@ op25_costas_loop_cc(struct demod_state* d) {
     /* OP25 max_phase = TWO_PI/4 = π/2 */
     const float max_phase = kPi / 2.0f;
     const float min_phase = -max_phase;
+    const float kRecenterPhase = kPi * 3.0f / 8.0f; /* 67.5 deg */
 
     for (int n = 0; n < pairs; n++) {
         const size_t nn = (size_t)n;
@@ -679,6 +680,17 @@ op25_costas_loop_cc(struct demod_state* d) {
         freq = freq + beta * error;
         phase = phase + freq + alpha * error;
 
+        /* Pocket25 fix: QPSK's phase detector is blind to whole quarter turns,
+         * so after a fade the loop can settle near +-90 deg (at or inside the
+         * clamp) and rotate every symbol a quarter turn: the sync word never
+         * matches again until a restart. The right lock is the one near 0 deg
+         * (the FLL has removed the frequency error), so move the loop back by a
+         * quarter turn whenever it strays past +-67.5 deg. */
+        if (phase > kRecenterPhase) {
+            phase -= kPi / 2.0f;
+        } else if (phase < -kRecenterPhase) {
+            phase += kPi / 2.0f;
+        }
         /* OP25 phase_limit (clamp to ±max_phase, NOT wrap)
          * From costas_loop_cc_impl.cc lines 183-188 */
         if (phase > max_phase) {
