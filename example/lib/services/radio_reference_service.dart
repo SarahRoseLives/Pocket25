@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io' show HandshakeException;
 import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
@@ -57,13 +58,20 @@ class RadioReferenceService extends ChangeNotifier {
     }
   }
 
+  /// RadioReference SOAP endpoint, over HTTPS so the login is encrypted
+  /// (Pocket25 used plain http://). Only the transport address: the
+  /// "http://api.radioreference.com/soap2/" namespace and SOAPAction strings in
+  /// the request are protocol identifiers and stay as they are. There is no
+  /// fallback to http: a failure is reported instead.
+  static const String _rrWsdlUrl = 'https://api.radioreference.com/soap2/?wsdl&v=latest&s=rpc';
+
   Future<bool> validateCredentials(String user, String pass) async {
     isLoading = true;
     errorMessage = null;
     notifyListeners();
     try {
       final authInfo = _buildAuthInfo(user, pass);
-      final wsdlUrl = "http://api.radioreference.com/soap2/?wsdl&v=latest&s=rpc";
+      final wsdlUrl = _rrWsdlUrl;
       final result = await _soapRequest(
         wsdlUrl,
         'getZipcodeInfo',
@@ -250,6 +258,9 @@ $authXml
       }
       
       return null;
+    } on HandshakeException catch (e) {
+      // HTTPS could not be set up. Never fall back to http: the login would go unencrypted.
+      throw Exception('Secure (HTTPS) connection to RadioReference failed: ${e.message}');
     } catch (e) {
       if (kDebugMode) {
         print('SOAP Request Error: $e');
@@ -307,7 +318,7 @@ $authXml
       notifyListeners();
       return null;
     }
-    final wsdlUrl = "http://api.radioreference.com/soap2/?wsdl&v=latest&s=rpc";
+    final wsdlUrl = _rrWsdlUrl;
     final authInfo = _buildAuthInfo(username!, password!);
     return await _soapRequest(wsdlUrl, 'getZipcodeInfo', {
       'zipcode': int.parse(zip),
@@ -546,7 +557,7 @@ $authXml
       notifyListeners();
       return null;
     }
-    final wsdlUrl = "http://api.radioreference.com/soap2/?wsdl&v=latest&s=rpc";
+    final wsdlUrl = _rrWsdlUrl;
     final authInfo = _buildAuthInfo(username!, password!);
     final result = await _soapRequest(wsdlUrl, 'getCountryList', {
       'authInfo': authInfo,
@@ -569,7 +580,7 @@ $authXml
       notifyListeners();
       return null;
     }
-    final wsdlUrl = "http://api.radioreference.com/soap2/?wsdl&v=latest&s=rpc";
+    final wsdlUrl = _rrWsdlUrl;
     final authInfo = _buildAuthInfo(username!, password!);
     return await _soapRequest(wsdlUrl, 'getCountryInfo', {
       'coid': countryId,
@@ -583,7 +594,7 @@ $authXml
       notifyListeners();
       return null;
     }
-    final wsdlUrl = "http://api.radioreference.com/soap2/?wsdl&v=latest&s=rpc";
+    final wsdlUrl = _rrWsdlUrl;
     final authInfo = _buildAuthInfo(username!, password!);
     return await _soapRequest(wsdlUrl, 'getStateInfo', {
       'stid': stateId,
@@ -597,7 +608,7 @@ $authXml
       notifyListeners();
       return null;
     }
-    final wsdlUrl = "http://api.radioreference.com/soap2/?wsdl&v=latest&s=rpc";
+    final wsdlUrl = _rrWsdlUrl;
     final authInfo = _buildAuthInfo(username!, password!);
     return await _soapRequest(wsdlUrl, 'getCountyInfo', {
       'ctid': countyId,
@@ -616,7 +627,7 @@ $authXml
       print('=== getTrsSites called for system $systemId ===');
     }
     
-    final wsdlUrl = "http://api.radioreference.com/soap2/?wsdl&v=latest&s=rpc";
+    final wsdlUrl = _rrWsdlUrl;
     final authInfo = _buildAuthInfo(username!, password!);
     final result = await _soapRequest(wsdlUrl, 'getTrsSites', {
       'sid': systemId,
@@ -675,7 +686,7 @@ $authXml
     }
     
     try {
-      final wsdlUrl = "http://api.radioreference.com/soap2/?wsdl&v=latest&s=rpc";
+      final wsdlUrl = _rrWsdlUrl;
       final authInfo = _buildAuthInfo(username!, password!);
       final result = await _soapRequest(wsdlUrl, 'getTrsTalkgroupCats', {
         'sid': systemId,
@@ -748,7 +759,7 @@ $authXml
       print('=== getTrsTalkgroups called for system $systemId ===');
     }
     
-    final wsdlUrl = "http://api.radioreference.com/soap2/?wsdl&v=latest&s=rpc";
+    final wsdlUrl = _rrWsdlUrl;
     final authInfo = _buildAuthInfo(username!, password!);
     final result = await _soapRequest(wsdlUrl, 'getTrsTalkgroups', {
       'sid': systemId,
