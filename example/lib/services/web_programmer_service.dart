@@ -2,21 +2,60 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:developer' as developer;
 import 'dart:io';
+import 'dart:math';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:shelf/shelf.dart';
 import 'package:shelf/shelf_io.dart' as shelf_io;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'database_service.dart';
 import 'scanning_service.dart';
 
-class WebProgrammerService {
+class WebProgrammerService with WidgetsBindingObserver {
   // Singleton pattern
   static WebProgrammerService? _instance;
-  
+
   HttpServer? _server;
   bool _isRunning = false;
   static const int _port = 8080;
   final DatabaseService _dbService = DatabaseService();
   ScanningService? _scanningService;
+
+  // ---- Security ----
+  // The server is reachable from any device on the same network, so:
+  //  - a random 6-digit PIN (new each time it is turned on) must be entered once
+  //    per browser; it is shown only on the phone;
+  //  - the browser then gets a random session cookie (HttpOnly, SameSite=Strict);
+  //  - requests must name the phone by IP address or localhost (blocks DNS
+  //    rebinding) and, if they say where they came from, come from this server's
+  //    own pages (blocks other websites sending changes);
+  //  - request bodies are size-limited;
+  //  - the server turns itself off after 10 minutes with no use, when the app
+  //    goes to the background, and after too many wrong PINs.
+  // It is never started automatically; a fresh app start always has it off.
+  static const Duration idleTimeout = Duration(minutes: 10);
+  static const int _maxJsonBody = 1024 * 1024; // 1 MB
+  static const int _maxCsvBody = 4 * 1024 * 1024; // 4 MB
+  static const int _pinFailuresBeforeLockout = 5;
+  static const Duration _pinLockout = Duration(seconds: 60);
+  static const int _pinFailuresBeforeShutdown = 20;
+  static const String _cookieName = 'p25session';
+  static const String _bodyTooLarge = 'Request body too large';
+  static final RegExp _allowedHost =
+      RegExp(r'^(\d{1,3}(\.\d{1,3}){3}|localhost|\[::1\])(:\d+)?$');
+
+  final Random _random = Random.secure();
+  String? _pin;
+  String? _sessionToken;
+  Timer? _idleTimer;
+  DateTime? _stopsAt;
+  int _pinFailures = 0;
+  DateTime? _lockedUntil;
+  String? _lastStopReason;
+
+  /// Bumped whenever the server state changes (started, stopped, used), so the
+  /// screen can redraw.
+  final ValueNotifier<int> changes = ValueNotifier<int>(0);
 
   WebProgrammerService._internal();
 
@@ -32,6 +71,15 @@ class WebProgrammerService {
   bool get isRunning => _isRunning;
   int get port => _port;
 
+  /// PIN to enter in the browser (only while running).
+  String? get pin => _pin;
+
+  /// When the server will turn itself off if nobody uses it.
+  DateTime? get stopsAt => _stopsAt;
+
+  /// Why the server last turned itself off (null if you turned it off).
+  String? get lastStopReason => _lastStopReason;
+
   Future<void> startServer() async {
     if (_isRunning) {
       return;
@@ -40,7 +88,14 @@ class WebProgrammerService {
     try {
       final handler = const Pipeline()
           .addMiddleware(logRequests())
+          .addMiddleware(_securityMiddleware)
           .addHandler(_handleRequest);
+
+      _pin = (_random.nextInt(900000) + 100000).toString();
+      _sessionToken = _randomToken();
+      _pinFailures = 0;
+      _lockedUntil = null;
+      _lastStopReason = null;
 
       _server = await shelf_io.serve(
         handler,
@@ -49,22 +104,240 @@ class WebProgrammerService {
       );
 
       _isRunning = true;
+      WidgetsBinding.instance.addObserver(this);
+      _touch();
       developer.log('Web Programmer server started on port $_port');
     } catch (e) {
+      _pin = null;
+      _sessionToken = null;
       developer.log('Failed to start Web Programmer server: $e');
       rethrow;
     }
   }
 
-  Future<void> stopServer() async {
+  Future<void> stopServer({String? reason}) async {
     if (!_isRunning || _server == null) {
       return;
     }
 
+    _idleTimer?.cancel();
+    _idleTimer = null;
+    WidgetsBinding.instance.removeObserver(this);
     await _server?.close(force: true);
     _server = null;
     _isRunning = false;
-    developer.log('Web Programmer server stopped');
+    _pin = null;
+    _sessionToken = null;
+    _stopsAt = null;
+    _lastStopReason = reason;
+    changes.value++;
+    developer.log('Web Programmer server stopped${reason != null ? ' ($reason)' : ''}');
+  }
+
+  /// Turn the server off when Pocket25 leaves the screen (another app, home
+  /// screen, or the phone's screen turning off).
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused && _isRunning) {
+      stopServer(reason: 'Pocket25 went to the background');
+    }
+  }
+
+  /// Restart the 10-minute idle clock.
+  void _touch() {
+    _idleTimer?.cancel();
+    _stopsAt = DateTime.now().add(idleTimeout);
+    _idleTimer = Timer(idleTimeout, () {
+      stopServer(reason: 'no use for 10 minutes');
+    });
+    changes.value++;
+  }
+
+  String _randomToken() {
+    final bytes = List<int>.generate(32, (_) => _random.nextInt(256));
+    return bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+  }
+
+  /// Compare without stopping at the first difference.
+  bool _sameSecret(String? a, String? b) {
+    if (a == null || b == null || a.length != b.length) return false;
+    var diff = 0;
+    for (var k = 0; k < a.length; k++) {
+      diff |= a.codeUnitAt(k) ^ b.codeUnitAt(k);
+    }
+    return diff == 0;
+  }
+
+  String? _cookie(Request request, String name) {
+    final header = request.headers['cookie'];
+    if (header == null) return null;
+    for (final part in header.split(';')) {
+      final kv = part.trim();
+      final eq = kv.indexOf('=');
+      if (eq > 0 && kv.substring(0, eq) == name) {
+        return kv.substring(eq + 1);
+      }
+    }
+    return null;
+  }
+
+  static const Map<String, String> _securityHeaders = {
+    'X-Frame-Options': 'DENY',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+    'Cache-Control': 'no-store',
+  };
+
+  Response _plain(int status, String message) => Response(
+        status,
+        body: jsonEncode({'error': message}),
+        headers: {'Content-Type': 'application/json', ..._securityHeaders},
+      );
+
+  /// Limit a request body to [max] bytes (also when no Content-Length is sent).
+  Stream<List<int>> _limitBody(Stream<List<int>> body, int max) async* {
+    var total = 0;
+    await for (final chunk in body) {
+      total += chunk.length;
+      if (total > max) {
+        throw const FormatException(_bodyTooLarge);
+      }
+      yield chunk;
+    }
+  }
+
+  Handler _securityMiddleware(Handler inner) {
+    return (Request request) async {
+      // 1. The browser must address the phone by IP or localhost. A web page
+      //    using a DNS name that points at the phone (DNS rebinding) is refused.
+      final host = request.headers['host'] ?? '';
+      if (!_allowedHost.hasMatch(host)) {
+        return _plain(403, 'Forbidden host');
+      }
+
+      // 2. Changes must come from this server's own pages.
+      final method = request.method.toUpperCase();
+      final changesData = method != 'GET' && method != 'HEAD';
+      if (changesData) {
+        final origin = request.headers['origin'];
+        if (origin != null && origin != 'http://$host') {
+          return _plain(403, 'Forbidden origin');
+        }
+      }
+
+      // 3. Size limit for anything sent to the phone.
+      final path = request.url.path;
+      final max = path.endsWith('import/csv') ? _maxCsvBody : _maxJsonBody;
+      final length = request.contentLength;
+      if (length != null && length > max) {
+        return _plain(413, 'Request too large');
+      }
+      if (changesData) {
+        request = request.change(body: _limitBody(request.read(), max));
+      }
+
+      // 4. PIN login.
+      if (path == 'login') {
+        return _withHeaders(await _handleLogin(request));
+      }
+      if (!_sameSecret(_cookie(request, _cookieName), _sessionToken)) {
+        if (method == 'GET' && !path.startsWith('api/')) {
+          return Response.seeOther('/login', headers: _securityHeaders);
+        }
+        return _plain(401, 'Enter the PIN shown on the phone first');
+      }
+
+      _touch();
+      return _withHeaders(await inner(request));
+    };
+  }
+
+  Response _withHeaders(Response r) => r.change(headers: _securityHeaders);
+
+  Future<Response> _handleLogin(Request request) async {
+    if (request.method.toUpperCase() == 'GET') {
+      return _loginPage(null);
+    }
+    if (request.method.toUpperCase() != 'POST') {
+      return _plain(405, 'Method not allowed');
+    }
+
+    final now = DateTime.now();
+    if (_lockedUntil != null && now.isBefore(_lockedUntil!)) {
+      final wait = _lockedUntil!.difference(now).inSeconds + 1;
+      return _loginPage('Too many wrong PINs. Wait $wait seconds and try again.');
+    }
+
+    String entered = '';
+    try {
+      final form = Uri.splitQueryString(await request.readAsString());
+      entered = (form['pin'] ?? '').trim();
+    } on FormatException catch (e) {
+      if (e.message == _bodyTooLarge) return _plain(413, 'Request too large');
+    } catch (_) {}
+
+    if (_sameSecret(entered, _pin)) {
+      _pinFailures = 0;
+      _lockedUntil = null;
+      _touch();
+      return Response.seeOther('/', headers: {
+        'Set-Cookie': '$_cookieName=$_sessionToken; Path=/; HttpOnly; SameSite=Strict',
+      });
+    }
+
+    _pinFailures++;
+    developer.log('Web Programmer: wrong PIN ($_pinFailures)');
+    if (_pinFailures >= _pinFailuresBeforeShutdown) {
+      // Answer first, then shut down.
+      Timer(const Duration(milliseconds: 200),
+          () => stopServer(reason: 'too many wrong PIN attempts'));
+      return _loginPage('Too many wrong PINs. The web programmer has been turned off.');
+    }
+    if (_pinFailures % _pinFailuresBeforeLockout == 0) {
+      _lockedUntil = now.add(_pinLockout);
+      return _loginPage('Too many wrong PINs. Wait 60 seconds and try again.');
+    }
+    return _loginPage("Wrong PIN. Check the PIN on the phone's Web Programmer screen.");
+  }
+
+  Response _loginPage(String? error) {
+    final message = error == null
+        ? ''
+        : '<p class="err">${const HtmlEscape().convert(error)}</p>';
+    return Response.ok(
+      '''<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Pocket25 Web Programmer - PIN</title>
+<style>
+body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+       background: #1a1a2e; color: #eee; display: flex; justify-content: center; padding-top: 15vh; }
+.box { background: #16213e; padding: 30px; border-radius: 15px; width: 300px; text-align: center; }
+input { font-size: 1.6em; width: 8em; text-align: center; letter-spacing: 0.2em; padding: 8px;
+        border-radius: 8px; border: 1px solid #0f3460; background: #0f3460; color: #fff; }
+button { margin-top: 16px; font-size: 1.1em; padding: 10px 24px; border: none; border-radius: 8px;
+         background: #e94560; color: #fff; }
+.err { color: #e57373; }
+small { color: #999; }
+</style>
+</head>
+<body>
+<div class="box">
+<h2>Pocket25 Web Programmer</h2>
+<p>Enter the PIN shown on the phone's Web Programmer screen.</p>
+$message
+<form method="post" action="/login">
+<input name="pin" inputmode="numeric" autocomplete="off" maxlength="6" autofocus required>
+<br><button type="submit">Open</button>
+</form>
+<p><small>Turns off after 10 minutes with no use.</small></p>
+</div>
+</body>
+</html>''',
+      headers: {'Content-Type': 'text/html; charset=utf-8'},
+    );
   }
 
   Future<Response> _handleRequest(Request request) async {
@@ -1089,6 +1362,21 @@ class WebProgrammerService {
     </div>
     
     <script>
+        // Show stored text as plain text, never as HTML or script.
+        function esc(v) {
+            return String(v ?? '').replace(/[&<>"'`]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;','`':'&#96;'}[c]));
+        }
+        // A value passed as a JavaScript string argument inside an onclick="..." attribute.
+        function jsArg(v) { return esc(JSON.stringify(String(v ?? ''))); }
+        // If the session has ended (server restarted with a new PIN), go back to the PIN page.
+        if (!window.__p25fetch) {
+            window.__p25fetch = window.fetch.bind(window);
+            window.fetch = async (...args) => {
+                const r = await window.__p25fetch(...args);
+                if (r.status === 401) { window.location.href = '/login'; }
+                return r;
+            };
+        }
         async function exportCSV() {
             try {
                 const response = await fetch('/api/systems/export/csv');
@@ -1173,10 +1461,10 @@ class WebProgrammerService {
                         return `
                         <div class="system-item">
                             <div class="system-header">
-                                <div class="system-name">${sys.system_name}</div>
+                                <div class="system-name">${esc(sys.system_name)}</div>
                                 <div class="system-actions">
-                                    <button class="small" onclick='window.location.href="/manage?system=${sys.system_id}"'>⚙️ Manage</button>
-                                    <button class="small danger" onclick="deleteSystem(${sys.system_id}, '${sys.system_name.replace(/'/g, "\\'")}')">🗑 Delete</button>
+                                    <button class="small" onclick='window.location.href="/manage?system=${Number(sys.system_id)}"'>⚙️ Manage</button>
+                                    <button class="small danger" onclick="deleteSystem(${Number(sys.system_id)}, ${jsArg(sys.system_name)})">🗑 Delete</button>
                                 </div>
                             </div>
                             <div class="system-details">
@@ -1343,6 +1631,21 @@ class WebProgrammerService {
     </div>
     
     <script>
+        // Show stored text as plain text, never as HTML or script.
+        function esc(v) {
+            return String(v ?? '').replace(/[&<>"'`]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;','`':'&#96;'}[c]));
+        }
+        // A value passed as a JavaScript string argument inside an onclick="..." attribute.
+        function jsArg(v) { return esc(JSON.stringify(String(v ?? ''))); }
+        // If the session has ended (server restarted with a new PIN), go back to the PIN page.
+        if (!window.__p25fetch) {
+            window.__p25fetch = window.fetch.bind(window);
+            window.fetch = async (...args) => {
+                const r = await window.__p25fetch(...args);
+                if (r.status === 401) { window.location.href = '/login'; }
+                return r;
+            };
+        }
         let sites = [];
         let talkgroups = [];
         
@@ -1379,8 +1682,8 @@ class WebProgrammerService {
             list.innerHTML = sites.map((site, i) => `
                 <div class="item">
                     <div>
-                        <strong>${site.site_name}</strong><br>
-                        <small>${site.control_channels[0].frequency} MHz ${site.nac ? '| NAC: ' + site.nac : ''}</small>
+                        <strong>${esc(site.site_name)}</strong><br>
+                        <small>${esc(site.control_channels[0].frequency)} MHz ${site.nac ? '| NAC: ' + esc(site.nac) : ''}</small>
                     </div>
                     <button class="small danger" onclick="removeSite(${i})">Remove</button>
                 </div>
@@ -1416,7 +1719,7 @@ class WebProgrammerService {
             
             list.innerHTML = talkgroups.map((tg, i) => `
                 <div class="item">
-                    <div><strong>${tg.tg_decimal}</strong> - ${tg.tg_name}</div>
+                    <div><strong>${esc(tg.tg_decimal)}</strong> - ${esc(tg.tg_name)}</div>
                     <button class="small danger" onclick="removeTalkgroup(${i})">Remove</button>
                 </div>
             `).join('');
@@ -1561,6 +1864,21 @@ class WebProgrammerService {
     </div>
     
     <script>
+        // Show stored text as plain text, never as HTML or script.
+        function esc(v) {
+            return String(v ?? '').replace(/[&<>"'`]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;','`':'&#96;'}[c]));
+        }
+        // A value passed as a JavaScript string argument inside an onclick="..." attribute.
+        function jsArg(v) { return esc(JSON.stringify(String(v ?? ''))); }
+        // If the session has ended (server restarted with a new PIN), go back to the PIN page.
+        if (!window.__p25fetch) {
+            window.__p25fetch = window.fetch.bind(window);
+            window.fetch = async (...args) => {
+                const r = await window.__p25fetch(...args);
+                if (r.status === 401) { window.location.href = '/login'; }
+                return r;
+            };
+        }
         const urlParams = new URLSearchParams(window.location.search);
         const systemId = urlParams.get('system');
         let currentSystem = null;
@@ -1597,13 +1915,13 @@ class WebProgrammerService {
                 return `
                     <div class="item">
                         <div>
-                            <strong style="font-size: 1.1em;">${site.site_name}</strong><br>
-                            <small style="color: #888;">${site.nac ? 'NAC: ' + site.nac + ' | ' : ''}${channels.length} channel(s) | Modulation: ${({lsm: 'LSM (simulcast)', c4fm: 'C4FM'})[site.modulation] || 'Auto'}</small><br>
-                            ${channels.map(ch => `<span class="frequency-tag">${ch.frequency} MHz</span>`).join('')}
+                            <strong style="font-size: 1.1em;">${esc(site.site_name)}</strong><br>
+                            <small style="color: #888;">${site.nac ? 'NAC: ' + esc(site.nac) + ' | ' : ''}${channels.length} channel(s) | Modulation: ${({lsm: 'LSM (simulcast)', c4fm: 'C4FM'})[site.modulation] || 'Auto'}</small><br>
+                            ${channels.map(ch => `<span class="frequency-tag">${esc(ch.frequency)} MHz</span>`).join('')}
                         </div>
                         <div>
-                            <button class="small" onclick="editSite(${site.site_id})">Edit</button>
-                            <button class="small danger" onclick="deleteSite(${site.site_id}, '${site.site_name}')">Delete</button>
+                            <button class="small" onclick="editSite(${Number(site.site_id)})">Edit</button>
+                            <button class="small danger" onclick="deleteSite(${Number(site.site_id)}, ${jsArg(site.site_name)})">Delete</button>
                         </div>
                     </div>
                 `;
@@ -1621,10 +1939,10 @@ class WebProgrammerService {
             
             list.innerHTML = talkgroups.map(tg => `
                 <div class="item">
-                    <div><strong>${tg.tg_decimal}</strong> - ${tg.tg_name}</div>
+                    <div><strong>${esc(tg.tg_decimal)}</strong> - ${esc(tg.tg_name)}</div>
                     <div>
-                        <button class="small" onclick="editTalkgroup(${tg.id}, ${tg.tg_decimal}, '${tg.tg_name}')">Edit</button>
-                        <button class="small danger" onclick="deleteTalkgroup(${tg.id})">Delete</button>
+                        <button class="small" onclick="editTalkgroup(${Number(tg.id)}, ${Number(tg.tg_decimal)}, ${jsArg(tg.tg_name)})">Edit</button>
+                        <button class="small danger" onclick="deleteTalkgroup(${Number(tg.id)})">Delete</button>
                     </div>
                 </div>
             `).join('');
@@ -1673,19 +1991,19 @@ class WebProgrammerService {
                     
                     <label style="display: block; margin-bottom: 10px; color: #e0e0e0;">
                         Site Name:
-                        <input type="text" id="edit_site_name" value="${site.site_name}" 
+                        <input type="text" id="edit_site_name" value="${esc(site.site_name)}" 
                                style="width: 100%; padding: 8px; margin-top: 5px; background: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.2); border-radius: 5px; color: #e0e0e0;">
                     </label>
                     
                     <label style="display: block; margin-bottom: 10px; color: #e0e0e0;">
                         Site Number:
-                        <input type="number" id="edit_site_number" value="${site.site_number || ''}" 
+                        <input type="number" id="edit_site_number" value="${esc(site.site_number || '')}" 
                                style="width: 100%; padding: 8px; margin-top: 5px; background: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.2); border-radius: 5px; color: #e0e0e0;">
                     </label>
                     
                     <label style="display: block; margin-bottom: 10px; color: #e0e0e0;">
                         NAC:
-                        <input type="text" id="edit_nac" value="${site.nac || ''}" 
+                        <input type="text" id="edit_nac" value="${esc(site.nac || '')}" 
                                style="width: 100%; padding: 8px; margin-top: 5px; background: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.2); border-radius: 5px; color: #e0e0e0;">
                     </label>
                     
@@ -1702,13 +2020,13 @@ class WebProgrammerService {
                     
                     <label style="display: block; margin-bottom: 10px; color: #e0e0e0;">
                         Latitude:
-                        <input type="number" step="any" id="edit_latitude" value="${site.latitude || ''}" 
+                        <input type="number" step="any" id="edit_latitude" value="${esc(site.latitude || '')}" 
                                style="width: 100%; padding: 8px; margin-top: 5px; background: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.2); border-radius: 5px; color: #e0e0e0;">
                     </label>
                     
                     <label style="display: block; margin-bottom: 20px; color: #e0e0e0;">
                         Longitude:
-                        <input type="number" step="any" id="edit_longitude" value="${site.longitude || ''}" 
+                        <input type="number" step="any" id="edit_longitude" value="${esc(site.longitude || '')}" 
                                style="width: 100%; padding: 8px; margin-top: 5px; background: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.2); border-radius: 5px; color: #e0e0e0;">
                     </label>
                     
@@ -1717,7 +2035,7 @@ class WebProgrammerService {
                     <button onclick="addControlChannelRow()" style="margin: 10px 0;">+ Add Channel</button>
                     
                     <div style="margin-top: 20px; display: flex; gap: 10px;">
-                        <button onclick="saveSiteEdit(${siteId})">Save</button>
+                        <button onclick="saveSiteEdit(${Number(siteId)})">Save</button>
                         <button class="secondary" onclick="closeEditForm()">Cancel</button>
                     </div>
                 </div>
@@ -1745,10 +2063,10 @@ class WebProgrammerService {
             const row = document.createElement('div');
             row.style.cssText = 'display: flex; gap: 10px; margin-bottom: 10px; align-items: center;';
             row.innerHTML = `
-                <input type="number" step="any" placeholder="Frequency (MHz)" value="${frequency}" 
+                <input type="number" step="any" placeholder="Frequency (MHz)" value="${esc(frequency)}" 
                        class="cc_freq" data-index="${rowIndex}"
                        style="flex: 1; padding: 8px; background: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.2); border-radius: 5px; color: #e0e0e0;">
-                <input type="number" placeholder="Priority" value="${priority}" 
+                <input type="number" placeholder="Priority" value="${esc(priority)}" 
                        class="cc_priority" data-index="${rowIndex}"
                        style="width: 80px; padding: 8px; background: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.2); border-radius: 5px; color: #e0e0e0;">
                 <button class="small danger" onclick="this.parentElement.remove()">✕</button>
@@ -2195,6 +2513,21 @@ class WebProgrammerService {
     </div>
 
     <script>
+        // Show stored text as plain text, never as HTML or script.
+        function esc(v) {
+            return String(v ?? '').replace(/[&<>"'`]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;','`':'&#96;'}[c]));
+        }
+        // A value passed as a JavaScript string argument inside an onclick="..." attribute.
+        function jsArg(v) { return esc(JSON.stringify(String(v ?? ''))); }
+        // If the session has ended (server restarted with a new PIN), go back to the PIN page.
+        if (!window.__p25fetch) {
+            window.__p25fetch = window.fetch.bind(window);
+            window.fetch = async (...args) => {
+                const r = await window.__p25fetch(...args);
+                if (r.status === 401) { window.location.href = '/login'; }
+                return r;
+            };
+        }
         let allSites = [];
         let lockedSiteKeys = new Set();
 
@@ -2235,7 +2568,7 @@ class WebProgrammerService {
             } catch (error) {
                 console.error('Error loading sites:', error);
                 document.getElementById('lockedSitesGrid').innerHTML = 
-                    `<p class="empty-message" style="color: #e57373;">Error: ${error.message}</p>`;
+                    `<p class="empty-message" style="color: #e57373;">Error: ${esc(error.message)}</p>`;
                 document.getElementById('unlockedSitesGrid').innerHTML = '';
             }
         }
@@ -2264,13 +2597,13 @@ class WebProgrammerService {
             return `
                 <div class="site-item ${isLocked ? 'locked' : 'unlocked'}">
                     <div class="site-info">
-                        <h3>${isLocked ? '🔒' : '🔓'} ${site.site_name}</h3>
+                        <h3>${isLocked ? '🔒' : '🔓'} ${esc(site.site_name)}</h3>
                         <div class="site-details">
-                            System: ${site.system_name} • Site ID: ${site.site_id}
+                            System: ${esc(site.system_name)} • Site ID: ${esc(site.site_id)}
                         </div>
                     </div>
                     <button class="small ${isLocked ? 'success' : 'danger'}" 
-                            onclick="toggleSiteLock(${site.system_id}, ${site.site_id})">
+                            onclick="toggleSiteLock(${Number(site.system_id)}, ${Number(site.site_id)})">
                         ${isLocked ? '🔓 Unlock' : '🔒 Lock'}
                     </button>
                 </div>

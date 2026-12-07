@@ -24,8 +24,16 @@ class _WebProgrammerScreenState extends State<WebProgrammerScreen> {
   void initState() {
     super.initState();
     _webService = WebProgrammerService(scanningService: widget.scanningService);
+    _webService!.changes.addListener(_onServerChanged);
     _loadIpAddress();
   }
+
+  void _onServerChanged() {
+    if (mounted) setState(() {});
+  }
+
+  String _clock(DateTime t) =>
+      '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
 
   Future<void> _loadIpAddress() async {
     try {
@@ -91,8 +99,10 @@ class _WebProgrammerScreenState extends State<WebProgrammerScreen> {
 
   @override
   void dispose() {
-    // Don't stop server on dispose - let it run in background
-    // Users can manually stop via the toggle switch
+    // Don't stop server on dispose - it keeps running while you use other
+    // screens. It still turns itself off after 10 min with no use, or when
+    // Pocket25 goes to the background.
+    _webService?.changes.removeListener(_onServerChanged);
     super.dispose();
   }
 
@@ -234,6 +244,37 @@ class _WebProgrammerScreenState extends State<WebProgrammerScreen> {
                         ),
                       ),
                       const SizedBox(height: 12),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: Colors.green.withValues(alpha: 0.1),
+                          border: Border.all(color: Colors.green),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Column(
+                          children: [
+                            const Text('PIN for the browser'),
+                            const SizedBox(height: 4),
+                            Text(
+                              _webService!.pin ?? '------',
+                              style: const TextStyle(
+                                fontSize: 32,
+                                fontWeight: FontWeight.bold,
+                                letterSpacing: 6,
+                              ),
+                            ),
+                            if (_webService!.stopsAt != null)
+                              Text(
+                                'Turns off at ${_clock(_webService!.stopsAt!)} unless used '
+                                '(10 min with no use), or when you leave Pocket25.',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(color: Colors.grey[400], fontSize: 12),
+                              ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 12),
                       _buildInfoRow(
                         'Device IP Address',
                         _ipAddress ?? 'Loading...',
@@ -306,7 +347,9 @@ class _WebProgrammerScreenState extends State<WebProgrammerScreen> {
                             const SizedBox(width: 8),
                             Expanded(
                               child: Text(
-                                'Open this URL in a web browser on any device connected to the same network.',
+                                'Open this URL in a web browser on a device on the same network and enter the PIN. '
+                                'Keep Pocket25 open on the phone while you use it: leaving the app or letting '
+                                'the screen turn off stops the web programmer. Use it only on networks you trust.',
                                 style: TextStyle(
                                   color: Colors.orange[300],
                                   fontSize: 13,
@@ -318,6 +361,13 @@ class _WebProgrammerScreenState extends State<WebProgrammerScreen> {
                       ),
                     ] else if (!_webService!.isRunning && !_isLoading) ...[
                       const SizedBox(height: 12),
+                      if (_webService!.lastStopReason != null) ...[
+                        Text(
+                          'Turned off automatically: ${_webService!.lastStopReason}.',
+                          style: TextStyle(color: Colors.orange[300], fontSize: 14),
+                        ),
+                        const SizedBox(height: 8),
+                      ],
                       Text(
                         'Enable the web server to get connection information.',
                         style: TextStyle(
