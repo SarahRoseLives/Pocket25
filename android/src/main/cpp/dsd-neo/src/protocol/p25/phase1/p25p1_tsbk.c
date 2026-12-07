@@ -4,7 +4,7 @@
  */
 /*-------------------------------------------------------------------------------
  * p25p1_tsbk.c
- * P25p1 Trunking Signal Block Handler (with majority-vote over 3 reps)
+ * P25p1 Trunking Signal Block Handler (each of up to 3 TSBKs decoded on its own)
  *
  * LWVMOBILE
  * 2022-10 DSD-FME Florida Man Edition
@@ -31,172 +31,24 @@
 #include <string.h>
 #include <time.h>
 
-void
-processTSBK(dsd_opts* opts, dsd_state* state) {
-    state->p25_p1_duid_tsbk++;
-
-    // Reset counters and buffers to avoid carryover from voice paths
-    state->voice_counter[0] = 0;
-    state->voice_counter[1] = 0;
-    memset(state->s_l4, 0, sizeof(state->s_l4));
-    memset(state->s_r4, 0, sizeof(state->s_r4));
-    opts->slot_preference = 2;
-
-    // Ensure slot index is sane when swapping protocols
-    state->currentslot = 0;
-
-    // Clear stale Active Channel messages after idle
-    const time_t now = time(NULL);
-    if ((now - state->last_active_time) > 3) {
-        memset(state->active_channel, 0, sizeof(state->active_channel));
-    }
-
-    // Buffers
-    uint8_t tsbk_dibit[98];
-    memset(tsbk_dibit, 0, sizeof(tsbk_dibit));
-
-    uint8_t tsbk_reliab[98]; // per-dibit reliability for soft decoding
-    memset(tsbk_reliab, 255, sizeof(tsbk_reliab));
-
-    uint8_t tsbk_byte[12]; // per repetition
-    memset(tsbk_byte, 0, sizeof(tsbk_byte));
-
-    // Store decoded 96 bits from each of the 3 repetitions
-    uint8_t rep_bits[3][96];
-    memset(rep_bits, 0, sizeof(rep_bits));
-    uint8_t rep_bytes[3][12];
-    memset(rep_bytes, 0, sizeof(rep_bytes));
-    int rep_crc[3] = {-2, -2, -2};
-
+/*
+ * Pocket25 LSM patch (backport of upstream dsd-neo b963c3c8, 2026-05-30):
+ * a TSDU carries up to three *different* TSBKs, each with its own last-block
+ * flag. This copy used to treat them as three repetitions of one message,
+ * majority-voted them and parsed only one, so the second and third TSBK of
+ * every multi-block TSDU (often grants and status broadcasts) were lost.
+ * Each block is now decoded, CRC-checked and handled on its own.
+ */
+static void
+tsbk_handle_block(dsd_opts* opts, dsd_state* state, const uint8_t tsbk_byte[12], int err) {
     unsigned long long int PDU[24];
     memset(PDU, 0, sizeof(PDU));
-
-    int tsbk_decoded_bits[96];
-    memset(tsbk_decoded_bits, 0, sizeof(tsbk_decoded_bits));
-
-    int i, j, k, x;
-    int err = -2; // CRC16 result (majority)
-
     int protectbit = 0;
     int MFID = 0xFF;
-
-    // Status-dibit skipping state
-    int skipdibit = 36 - 14;
-    int status_count = 1;
-    int dibit_count = 0;
-    UNUSED(status_count);
-    UNUSED(dibit_count);
-
-    // Collect up to 3 repetitions of 101 dibits (with status dibits interlaced)
-    int reps_got = 0;
-    for (j = 0; j < 3; j++) {
-        k = 0;
-        for (i = 0; i < 101; i++) {
-            uint8_t rel = 255;
-            int dibit = getDibitWithReliability(opts, state, &rel);
-            if ((skipdibit / 36) == 0) {
-                dibit_count++;
-                tsbk_dibit[k] = (uint8_t)dibit;
-                tsbk_reliab[k] = rel;
-                k++;
-            } else {
-                skipdibit = 0;
-                status_count++;
-            }
-            skipdibit++;
-        }
-
-        // 1/2-rate soft decode this repetition
-        (void)p25_12_soft(tsbk_dibit, tsbk_reliab, tsbk_byte);
-
-        // Convert decoded bytes into a 96-bit MSB-first vector
-        k = 0;
-        for (i = 0; i < 12; i++) {
-            for (x = 0; x < 8; x++) {
-                tsbk_decoded_bits[k++] = ((tsbk_byte[i] << x) & 0x80) >> 7;
-            }
-        }
-        for (i = 0; i < 96; i++) {
-            rep_bits[j][i] = (uint8_t)(tsbk_decoded_bits[i] & 1);
-        }
-        memcpy(rep_bytes[j], tsbk_byte, 12);
-
-        // Compute per-repetition CRC16 over first 80 bits for later selection
-        rep_crc[j] = crc16_lb_bridge(tsbk_decoded_bits, 80);
-
-        reps_got++;
-
-        // If this repetition indicates Last Block, further reps typically stop.
-        // Use what we have for majority to avoid blending with the next message.
-        int lb_rep = (tsbk_byte[0] >> 7) & 0x1;
-        if (lb_rep) {
-            break;
-        }
-    }
-
-    // Majority-vote across available repetitions (1..3)
-    uint8_t maj_bits[96];
-    memset(maj_bits, 0, sizeof(maj_bits));
-    int reps = (reps_got > 0) ? reps_got : 1;
-    int thresh = (reps >= 2) ? ((reps + 1) / 2) : 1;
-    for (i = 0; i < 96; i++) {
-        int sum = 0;
-        for (int r = 0; r < reps; r++) {
-            sum += (int)rep_bits[r][i];
-        }
-        maj_bits[i] = (uint8_t)((sum >= thresh) ? 1 : 0);
-    }
-
-    // Select best repetition: prefer any CRC-pass rep; otherwise fall back to majority
-    int sel_idx = -1;
-    for (int r = 0; r < reps; r++) {
-        if (rep_crc[r] == 0) {
-            sel_idx = r;
-            break;
-        }
-    }
-    if (sel_idx >= 0) {
-        // Use passing repetition
-        memcpy(tsbk_byte, rep_bytes[sel_idx], 12);
-        err = 0;
-    } else {
-        // No rep passed; compute CRC on majority and use majority bytes
-        int maj_bits_int[96];
-        for (i = 0; i < 96; i++) {
-            maj_bits_int[i] = (int)maj_bits[i];
-        }
-        err = crc16_lb_bridge(maj_bits_int, 80);
-        // Rebuild bytes from majority bits for downstream parsing
-        for (i = 0; i < 12; i++) {
-            int byte = 0;
-            for (x = 0; x < 8; x++) {
-                byte = (byte << 1) | (maj_bits[(i * 8) + x] & 1);
-            }
-            tsbk_byte[i] = (uint8_t)byte;
-        }
-    }
-
-    // Update FEC counters once per message
-    if (err == 0) {
-        // Refresh CC activity on any good TSBK decode to keep the SM from
-        // hunting prematurely when CC is healthy but TSBK cadence is sparse.
-        state->last_cc_sync_time = time(NULL);
-        state->last_cc_sync_time_m = dsd_time_now_monotonic_s();
-        state->p25_p1_fec_ok++;
-#ifdef USE_RTLSDR
-        dsd_rtl_stream_metrics_hook_p25p1_ber_update(1, 0);
-#endif
-    } else {
-        state->p25_p1_fec_err++;
-#ifdef USE_RTLSDR
-        dsd_rtl_stream_metrics_hook_p25p1_ber_update(0, 1);
-#endif
-    }
 
     // Basic field extraction
     MFID = tsbk_byte[1];
     protectbit = (tsbk_byte[0] >> 6) & 0x1;
-    /* lb not needed here: only used intra-repetition for early break */
 
     // Prepare a MAC-like PDU form when applicable
     PDU[0] = 0x07; // P25p1 TSBK DUID
@@ -213,7 +65,7 @@ processTSBK(dsd_opts* opts, dsd_state* state) {
     PDU[11] = 0;
     PDU[1] ^= 0x40; // flip to match MAC_PDU flavor (3D -> 7D)
 
-    // Downstream handling on majority-decoded frame
+    // Downstream handling of this block
     if (MFID < 0x2 && protectbit == 0 && err == 0 && PDU[1] != 0x7B) {
         fprintf(stderr, "%s", KYEL);
         process_MAC_VPDU(opts, state, 0, PDU);
@@ -394,6 +246,94 @@ processTSBK(dsd_opts* opts, dsd_state* state) {
             state->p2_sysid = sysid;
         }
         p25_confirm_idens_for_current_site(state);
+    }
+
+    fprintf(stderr, "%s", KNRM);
+}
+
+void
+processTSBK(dsd_opts* opts, dsd_state* state) {
+    state->p25_p1_duid_tsbk++;
+
+    // Reset counters and buffers to avoid carryover from voice paths
+    state->voice_counter[0] = 0;
+    state->voice_counter[1] = 0;
+    memset(state->s_l4, 0, sizeof(state->s_l4));
+    memset(state->s_r4, 0, sizeof(state->s_r4));
+    opts->slot_preference = 2;
+
+    // Ensure slot index is sane when swapping protocols
+    state->currentslot = 0;
+
+    // Clear stale Active Channel messages after idle
+    const time_t now = time(NULL);
+    if ((now - state->last_active_time) > 3) {
+        memset(state->active_channel, 0, sizeof(state->active_channel));
+    }
+
+    // Block reader state: status-dibit skipping runs on across the blocks
+    uint8_t tsbk_dibit[98];
+    uint8_t tsbk_reliab[98]; // per-dibit reliability for soft decoding
+    uint8_t tsbk_byte[12];
+    int tsbk_decoded_bits[96];
+    int skipdibit = 36 - 14;
+    int i, k, x;
+
+    // Up to 3 TSBKs, each decoded and handled on its own
+    for (int block = 0; block < 3; block++) {
+        memset(tsbk_dibit, 0, sizeof(tsbk_dibit));
+        memset(tsbk_reliab, 255, sizeof(tsbk_reliab));
+        memset(tsbk_byte, 0, sizeof(tsbk_byte));
+        k = 0;
+        for (i = 0; i < 101; i++) {
+            uint8_t rel = 255;
+            int dibit = getDibitWithReliability(opts, state, &rel);
+            if ((skipdibit / 36) == 0) {
+                tsbk_dibit[k] = (uint8_t)dibit;
+                tsbk_reliab[k] = rel;
+                k++;
+            } else {
+                skipdibit = 0;
+            }
+            skipdibit++;
+        }
+
+        // 1/2-rate soft decode this block
+        (void)p25_12_soft(tsbk_dibit, tsbk_reliab, tsbk_byte);
+
+        // CRC16 over the first 80 bits (MSB-first)
+        k = 0;
+        for (i = 0; i < 12; i++) {
+            for (x = 0; x < 8; x++) {
+                tsbk_decoded_bits[k++] = ((tsbk_byte[i] << x) & 0x80) >> 7;
+            }
+        }
+        int err = crc16_lb_bridge(tsbk_decoded_bits, 80);
+
+        // FEC counters once per block
+        if (err == 0) {
+            // Refresh CC activity on any good TSBK decode to keep the SM from
+            // hunting prematurely when CC is healthy but TSBK cadence is sparse.
+            state->last_cc_sync_time = time(NULL);
+            state->last_cc_sync_time_m = dsd_time_now_monotonic_s();
+            state->p25_p1_fec_ok++;
+#ifdef USE_RTLSDR
+            dsd_rtl_stream_metrics_hook_p25p1_ber_update(1, 0);
+#endif
+        } else {
+            state->p25_p1_fec_err++;
+#ifdef USE_RTLSDR
+            dsd_rtl_stream_metrics_hook_p25p1_ber_update(0, 1);
+#endif
+        }
+
+        tsbk_handle_block(opts, state, tsbk_byte, err);
+
+        // Last-block flag ends the TSDU (same stop rule as before this patch,
+        // so frame alignment with the next sync is unchanged).
+        if ((tsbk_byte[0] >> 7) & 0x1) {
+            break;
+        }
     }
 
     fprintf(stderr, "%s", KNRM);
