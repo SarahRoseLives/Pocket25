@@ -62,7 +62,7 @@ class MainScreen extends StatefulWidget {
   State<MainScreen> createState() => _MainScreenState();
 }
 
-class _MainScreenState extends State<MainScreen> {
+class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
   final _dsdFlutterPlugin = DsdFlutter();
   final _settingsService = SettingsService();
   final _db = DatabaseService();
@@ -89,6 +89,7 @@ class _MainScreenState extends State<MainScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _scanningService = ScanningService(
       _dsdFlutterPlugin,
       _settingsService,
@@ -109,10 +110,7 @@ class _MainScreenState extends State<MainScreen> {
     _scanningService.onLog = (line) {
       if (!mounted) return;
       final t = DateTime.now();
-      setState(() {
-        _logLines.add('$line (${_two(t.hour)}:${_two(t.minute)}:${_two(t.second)})');
-        _trimLog();
-      });
+      _queueLog('$line (${_two(t.hour)}:${_two(t.minute)}:${_two(t.second)})');
     };
     PackageInfo.fromPlatform().then((p) {
       _appVersion = '${p.version}+${p.buildNumber} (${p.packageName})';
@@ -254,7 +252,7 @@ class _MainScreenState extends State<MainScreen> {
     await _applyTalkgroupFilter();
     await _applyPriorityTalkgroups();
     if (_logSessionOpen && before != 'not yet applied' && before != _filterDesc && mounted) {
-      setState(() => _logLines.add('[cfg] Talkgroup filter changed: $_filterDesc'));
+      _queueLog('[cfg] Talkgroup filter changed: $_filterDesc');
     }
   }
 
@@ -287,7 +285,7 @@ class _MainScreenState extends State<MainScreen> {
       debugPrint('Error syncing priority talkgroups: $e');
     }
     if (_logSessionOpen && mounted) {
-      setState(() => _logLines.add('[cfg] Priority talkgroups changed: $_priorityDesc'));
+      _queueLog('[cfg] Priority talkgroups changed: $_priorityDesc');
     }
   }
 
@@ -388,6 +386,8 @@ class _MainScreenState extends State<MainScreen> {
     _siteEventSubscription?.cancel();
     _callTimeoutTimer?.cancel();
     _filterSyncTimer?.cancel();
+    _logFlushTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
     _logScrollController.dispose();
     _scanningService.removeListener(_onScanningServiceChanged);
     _scanningService.dispose();
@@ -397,22 +397,64 @@ class _MainScreenState extends State<MainScreen> {
   void _listenToOutput() {
     _outputSubscription = _dsdFlutterPlugin.outputStream.listen((line) {
       _watchForUsbErrors(line);
-      setState(() {
-        _logLines.add(line);
-        _trimLog();
-      });
-
-      // Auto-scroll log when on log tab
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (_logScrollController.hasClients && _currentIndex == 1) {
-          _logScrollController.animateTo(
-            _logScrollController.position.maxScrollExtent,
-            duration: const Duration(milliseconds: 100),
-            curve: Curves.easeOut,
-          );
-        }
-      });
+      _queueLog(line);
     });
+  }
+
+  // ---- Batched log updates (Pocket25 LSM patch) -----------------------------
+  // The decoder can print well over 100 lines a second. Redrawing the whole
+  // screen and starting a scroll animation for every line kept the UI thread
+  // busy, and after time in the background the backlog made the app hang on
+  // return. Lines are now collected and added 4 times a second with one
+  // redraw and one scroll; in the background they're stored without redraws.
+  final List<String> _pendingLog = [];
+  Timer? _logFlushTimer;
+  bool _appInForeground = true;
+
+  void _queueLog(String line) {
+    _pendingLog.add(line);
+    _logFlushTimer ??= Timer(const Duration(milliseconds: 250), _flushLog);
+  }
+
+  /// Moves queued lines into the log. [redraw] false is for callers that are
+  /// about to rebuild anyway (session start/end).
+  void _flushLog({bool redraw = true}) {
+    _logFlushTimer?.cancel();
+    _logFlushTimer = null;
+    if (_pendingLog.isEmpty) return;
+    _logLines.addAll(_pendingLog);
+    _pendingLog.clear();
+    _trimLog();
+    if (!redraw || !mounted || !_appInForeground) return;
+    setState(() {});
+    _scrollLogToEnd(animate: true);
+  }
+
+  void _scrollLogToEnd({required bool animate}) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!_logScrollController.hasClients || _currentIndex != 1) return;
+      final end = _logScrollController.position.maxScrollExtent;
+      if (animate) {
+        _logScrollController.animateTo(end,
+            duration: const Duration(milliseconds: 100), curve: Curves.easeOut);
+      } else {
+        _logScrollController.jumpTo(end);
+      }
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final fg = state == AppLifecycleState.resumed;
+    if (fg == _appInForeground) return;
+    _appInForeground = fg;
+    if (fg && mounted) {
+      // Back on screen: one redraw with everything logged meanwhile, and jump
+      // (not animate) to the end.
+      _flushLog(redraw: false);
+      setState(() {});
+      _scrollLogToEnd(animate: false);
+    }
   }
 
   void _listenToCallEvents() {
@@ -566,7 +608,7 @@ class _MainScreenState extends State<MainScreen> {
     if (_usbErrorTimes.length >= 5 && _scanningService.isSystemScanActive) {
       _usbErrorTimes.clear();
       if (mounted) {
-        setState(() => _logLines.add('[cfg] Radio not responding (repeated USB errors): scan stopped'));
+        _queueLog('[cfg] Radio not responding (repeated USB errors): scan stopped');
       }
       _scanningService.reportRadioNotResponding();
     }
@@ -635,6 +677,8 @@ class _MainScreenState extends State<MainScreen> {
 
   void _beginLogSession({required bool system}) {
     final now = DateTime.now();
+    _flushLog(redraw: false); // drop lines from the old session with it
+    _pendingLog.clear();
     _logLines.clear();
     _logSessionOpen = true;
     _logSessionIsSystem = system;
@@ -665,6 +709,7 @@ class _MainScreenState extends State<MainScreen> {
       final d = now.difference(start);
       dur = ' (duration ${d.inHours > 0 ? '${d.inHours}:' : ''}${_two(d.inMinutes % 60)}:${_two(d.inSeconds % 60)})';
     }
+    _flushLog(redraw: false); // keep the last lines above the footer
     setState(() {
       _logLines.add('[cfg] ===== SESSION END ${_stamp(now)}$dur — $reason =====');
       _logLines.addAll(_configLines());
