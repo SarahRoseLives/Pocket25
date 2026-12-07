@@ -74,7 +74,7 @@ print_datascope(dsd_opts* opts, dsd_state* state, const float* sbuf2, int count)
         }
         spectrum[o]++;
     }
-    if (state->symbolcnt > (4800 / opts->scoperate)) {
+    if (state->symbolcnt > (uint32_t)(4800 / opts->scoperate)) {
         state->symbolcnt = 0;
         fprintf(stderr, "\n");
         fprintf(stderr, "Demod mode:     %s                Nac:                     %4X\n", modulation, state->nac);

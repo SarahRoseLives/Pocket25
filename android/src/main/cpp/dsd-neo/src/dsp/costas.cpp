@@ -29,6 +29,7 @@
 namespace {
 
 constexpr float kTwoPi = 6.28318530717958647692f;
+static bool g_warned_ted_dl_oversize = false;
 constexpr float kPi = 3.14159265358979323846f;
 
 static inline bool
@@ -119,10 +120,16 @@ mmse_interp_8tap(const float* s, float mu) {
     const float* taps_hi = mmse_taps[idx_hi];
     float one_minus_frac = 1.0f - frac;
 
+    /* GNU Radio's fir_filter stores taps REVERSED before the dot product, so
+     * the table rows above must be applied back-to-front. Applied straight,
+     * the interpolator runs backward in time (x[4 - mu] instead of x[3 + mu]),
+     * which inverts the fractional feedback of the Gardner timing loop and
+     * makes it limit-cycle across a whole sample.
+     * Backported from upstream dsd-neo 82a066b7 (#332). */
     float acc = 0.0f;
     for (int k = 0; k < MMSE_NTAPS; k++) {
         float tap = one_minus_frac * taps_lo[k] + frac * taps_hi[k];
-        acc += tap * s[k];
+        acc += tap * s[MMSE_NTAPS - 1 - k];
     }
     return acc;
 }
@@ -302,6 +309,13 @@ op25_gardner_cc(struct demod_state* d) {
         int twice_sps_required = (twice_sps_op25 > twice_sps_mmse) ? twice_sps_op25 : twice_sps_mmse;
 
         if (twice_sps_required > TED_DL_SIZE) {
+            /* Say once why CQPSK output stopped instead of failing silently
+             * (backported from upstream dsd-neo 9d4b5927). */
+            if (!g_warned_ted_dl_oversize) {
+                fprintf(stderr, "[GARDNER] disabled: required delay line %d exceeds TED_DL_SIZE=%d (sps=%d)\n",
+                        twice_sps_required, TED_DL_SIZE, sps);
+                g_warned_ted_dl_oversize = true;
+            }
             d->lp_len = 0;
             return;
         }
@@ -633,6 +647,7 @@ op25_costas_loop_cc(struct demod_state* d) {
     /* OP25 max_phase = TWO_PI/4 = π/2 */
     const float max_phase = kPi / 2.0f;
     const float min_phase = -max_phase;
+    const float kRecenterPhase = kPi * 3.0f / 8.0f; /* 67.5 deg */
 
     for (int n = 0; n < pairs; n++) {
         const size_t nn = (size_t)n;
@@ -665,6 +680,17 @@ op25_costas_loop_cc(struct demod_state* d) {
         freq = freq + beta * error;
         phase = phase + freq + alpha * error;
 
+        /* Pocket25 fix: QPSK's phase detector is blind to whole quarter turns,
+         * so after a fade the loop can settle near +-90 deg (at or inside the
+         * clamp) and rotate every symbol a quarter turn: the sync word never
+         * matches again until a restart. The right lock is the one near 0 deg
+         * (the FLL has removed the frequency error), so move the loop back by a
+         * quarter turn whenever it strays past +-67.5 deg. */
+        if (phase > kRecenterPhase) {
+            phase -= kPi / 2.0f;
+        } else if (phase < -kRecenterPhase) {
+            phase += kPi / 2.0f;
+        }
         /* OP25 phase_limit (clamp to ±max_phase, NOT wrap)
          * From costas_loop_cc_impl.cc lines 183-188 */
         if (phase > max_phase) {

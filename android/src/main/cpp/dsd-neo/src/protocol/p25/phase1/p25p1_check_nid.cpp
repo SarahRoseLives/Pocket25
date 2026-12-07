@@ -68,12 +68,17 @@ check_NID(char* bch_code, int* new_nac, char* new_duid, unsigned char parity) {
         new_duid[1] = new_duid_1 + '0';
         new_duid[2] = 0; // Null terminate
 
-        // Check the parity
-        unsigned char expected_parity = parity_table.get_value(new_duid_0, new_duid_1);
-
-        if (expected_parity != parity) {
-            // BCH decoded but parity disagrees: report explicit mismatch
-            result = -1;
+        // Pocket25 LSM backport (upstream dsd-neo b9ff8717 / c7a5077f): the
+        // 64th parity bit is outside the BCH(63,16) code, so a disagreement
+        // after a clean BCH decode no longer drops the frame (sdrtrunk does
+        // the same). A DUID outside the defined set (HDU, TDU, LDU1, TSDU,
+        // LDU2, PDU, TDULC) is a BCH miscorrection and is rejected instead.
+        (void)parity;
+        (void)parity_table;
+        static const bool kDuidValid[16] = {true,  false, false, true,  false, true,  false, true,
+                                            false, false, true,  false, true,  false, false, true};
+        if (!kDuidValid[(new_duid_0 << 2) | new_duid_1]) {
+            result = 0;
         } else {
             result = 1;
         }
